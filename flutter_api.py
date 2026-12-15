@@ -297,20 +297,25 @@ def _build_mobile_digest(language: str) -> dict:
     return {"groups": result, "total": total}
 
 
-def _refresh_mobile_digest():
-    """Rebuild every language's digest; skip if a rebuild is already running."""
+def _refresh_mobile_digest() -> list:
+    """Rebuild every language's digest; skip if a rebuild is already running.
+
+    Returns the languages whose build failed.
+    """
     global _mobile_cache_building
     with _mobile_cache_lock:
         if _mobile_cache_building:
-            return
+            return []
         _mobile_cache_building = True
 
+    failed = []
     try:
         for lang in sources.LANGUAGE_CODES:
             try:
                 payload = _build_mobile_digest(lang)
             except Exception as e:
                 logger.error(f"Mobile digest cache build failed for '{lang}': {e}")
+                failed.append(lang)
                 continue
             with _mobile_cache_lock:
                 _mobile_digest_cache[lang] = {
@@ -324,14 +329,24 @@ def _refresh_mobile_digest():
     finally:
         with _mobile_cache_lock:
             _mobile_cache_building = False
+    return failed
 
 
 def _mobile_digest_loop():
-    """Refresh cache on startup, then every 60 minutes."""
-    _refresh_mobile_digest()
+    """Refresh cache on startup, then every 60 minutes.
+
+    This thread starts when the module is imported, which can be before the
+    server has run init_db(), so it makes sure the schema (including the
+    language columns) is there first. A failed language is retried after a
+    minute instead of an hour.
+    """
+    try:
+        database.init_db()
+    except Exception as e:
+        logger.error(f"Mobile digest: init_db failed: {e}")
     while True:
-        time.sleep(3600)
-        _refresh_mobile_digest()
+        failed = _refresh_mobile_digest()
+        time.sleep(60 if failed else 3600)
 
 
 # Start background thread
