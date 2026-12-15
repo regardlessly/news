@@ -1,21 +1,35 @@
 #!/usr/bin/env python3
 """
-App 1 — CNA News Fetcher (batch script)
+App 1 — News Fetcher (batch script)
+
+Pulls senior-relevant news for every news language, each from its own
+publisher (see sources.py), and summarises it in that language:
+
+    en  CNA               section pages
+    zh  Lianhe Zaobao     Google News sitemap
+    ms  Berita Harian     Google News sitemap
+    ta  Tamil Murasu      Google News sitemap
 
 Usage:
-    python fetch_news.py
+    python fetch_news.py               # every language
+    python fetch_news.py --lang zh ms  # only these
 
-Schedule with cron (daily at 7 AM SGT = 23:00 UTC):
-    0 23 * * * cd /path/to/project && .venv/bin/python fetch_news.py >> fetch.log 2>&1
+Run once a day around 5-6 AM SGT (the app's digest is ready by morning).
+On Railway this runs as a cron service — see railway.fetcher.toml.
 """
+import argparse
 import logging
+import os
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Set
 
 import database
 import scraper
+import sph_scraper
 import summariser
+from sources import CNA, LANGUAGE_CODES, SECTION_LABELS, SOURCES, NewsSource
 
 logging.basicConfig(
     level=logging.INFO,
@@ -25,140 +39,140 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# CNA keeps its previous limit. The SPH papers list ~48 hours in their sitemap;
+# only articles newer than the lookback are considered, and each page fetch
+# waits the sites' 10 s crawl delay, so the per-section cap bounds run time
+# (Zaobao: 6 sections x 10 = at most ~10 minutes).
+CNA_PER_SECTION = 20
+SPH_PER_SECTION = int(os.environ.get("SPH_PER_SECTION", "10"))
+SPH_LOOKBACK_HOURS = int(os.environ.get("SPH_LOOKBACK_HOURS", "30"))
 
-def main():
-    start = time.time()
-    logger.info("=" * 60)
-    logger.info(f"CNA News Fetch started at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    logger.info("=" * 60)
 
-    # 1. Initialise DB
-    logger.info("Initialising database...")
-    database.init_db()
+def _select_senior(articles: List[Dict], per_section: int) -> List[Dict]:
+    """Keep the most senior-relevant articles of each section (by title)."""
+    by_section: Dict[str, List[Dict]] = {}
+    for art in articles:
+        by_section.setdefault((art.get("section") or "other").lower(), []).append(art)
 
-    # 2. Prune articles older than 7 days
-    deleted = database.delete_old_articles(days=7)
-    logger.info(f"Pruned {deleted} articles older than 7 days")
+    kept: List[Dict] = []
+    for section, arts in by_section.items():
+        label = SECTION_LABELS.get(section, section.title())
+        selected = summariser.select_senior_articles(label, arts, top_n=per_section)
+        logger.info(f"  {label}: {len(selected)} of {len(arts)} kept")
+        kept.extend(selected)
+    return kept
 
-    # 3. Get existing URLs to avoid re-scraping
-    existing_urls = database.get_all_urls()
-    logger.info(f"Existing articles in DB: {len(existing_urls)}")
 
-    # 4. Scrape CNA
-    logger.info("Starting CNA scrape...")
+def _insert(articles: List[Dict]) -> int:
+    inserted = 0
+    for art in articles:
+        try:
+            database.insert_article(
+                url=art["url"],
+                title=art["title"],
+                section=art["section"],
+                # Premium articles carry only the publisher's public teaser.
+                full_text=art.get("full_text") or art.get("teaser") or "",
+                published_at=art.get("published_at"),
+                language=art.get("language", "en"),
+                source=art.get("source", "cna"),
+                is_premium=bool(art.get("is_premium")),
+                image_url=art.get("image_url"),
+            )
+            inserted += 1
+        except Exception as e:
+            # Most likely a duplicate URL (UNIQUE constraint)
+            logger.debug(f"Skipped (duplicate or error): {art.get('url')} — {e}")
+    return inserted
 
+
+def ingest_cna(existing_urls: Set[str]) -> int:
+    """CNA: scrape every section page, then keep the senior-relevant articles."""
     def progress(current, total, url):
         if current % 10 == 0 or current == total:
             logger.info(f"  Progress: {current}/{total} articles processed")
 
-    raw_articles = scraper.scrape_all(
-        existing_urls=existing_urls,
-        progress_callback=progress,
-    )
-    logger.info(f"Scraped {len(raw_articles)} new articles")
+    raw = scraper.scrape_all(existing_urls=existing_urls, progress_callback=progress)
+    logger.info(f"[cna] Scraped {len(raw)} new articles")
+    if not raw:
+        return 0
+    return _insert(_select_senior(raw, CNA_PER_SECTION))
 
-    if not raw_articles:
-        logger.info("No new articles found. Exiting.")
-        elapsed = time.time() - start
-        logger.info(f"Done in {elapsed:.1f}s")
-        return
 
-    # 5. Filter for senior-relevant articles only
-    logger.info("Filtering for senior-relevant articles...")
-    section_labels = {
-        "singapore": "Singapore", "asia": "Asia", "world": "World",
-        "business": "Business", "sport": "Sport",
-    }
+def ingest_sph(src: NewsSource, existing_urls: Set[str]) -> int:
+    """SPH papers: pick from sitemap titles first, then fetch only those pages."""
+    since = datetime.now(timezone.utc) - timedelta(hours=SPH_LOOKBACK_HOURS)
+    candidates = sph_scraper.list_recent(src, since=since, existing_urls=existing_urls)
+    if not candidates:
+        return 0
+    picked = _select_senior(candidates, SPH_PER_SECTION)
+    logger.info(f"[{src.source}] Fetching {len(picked)} articles...")
+    return _insert(sph_scraper.fetch_articles(picked))
 
-    # Group scraped articles by section
-    by_section: dict = {}
-    for art in raw_articles:
-        s = (art.get("section") or "other").lower()
-        by_section.setdefault(s, []).append(art)
 
-    senior_articles: list = []
-    for section, arts in by_section.items():
-        label = section_labels.get(section, section.title())
-        logger.info(f"  Selecting senior-relevant articles for '{label}' ({len(arts)} scraped)...")
-        selected = summariser.select_senior_articles(label, arts, top_n=20)
-        senior_articles.extend(selected)
-        logger.info(f"  → {len(selected)} senior-relevant articles kept")
+def main(languages: List[str]) -> None:
+    start = time.time()
+    logger.info("=" * 60)
+    logger.info(f"News fetch started at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} — languages: {', '.join(languages)}")
+    logger.info("=" * 60)
 
-    filtered_out = len(raw_articles) - len(senior_articles)
-    logger.info(f"Senior filter: {len(senior_articles)} kept, {filtered_out} filtered out")
+    database.init_db()
+    deleted = database.delete_old_articles(days=7)
+    logger.info(f"Pruned {deleted} articles older than 7 days")
+    existing_urls = database.get_all_urls()
+    logger.info(f"Existing articles in DB: {len(existing_urls)}")
 
-    # 6. Insert only senior-relevant articles into DB
-    logger.info("Inserting senior-relevant articles into database...")
-    inserted: list = []
-    skipped = 0
-
-    for art in senior_articles:
+    # One publisher failing (site down, layout change) must not stop the others.
+    results: Dict[str, str] = {}
+    for src in SOURCES:
+        if src.language not in languages:
+            continue
+        logger.info(f"--- {src.language_label} · {src.name} ---")
         try:
-            article_id = database.insert_article(
-                url=art["url"],
-                title=art["title"],
-                section=art["section"],
-                full_text=art.get("full_text", ""),
-                published_at=art.get("published_at"),
-            )
-            inserted.append({
-                "id": article_id,
-                "title": art["title"],
-                "full_text": art.get("full_text", ""),
-            })
+            n = ingest_cna(existing_urls) if src is CNA else ingest_sph(src, existing_urls)
+            results[src.language] = f"{n} inserted"
         except Exception as e:
-            # Most likely a duplicate URL (UNIQUE constraint)
-            skipped += 1
-            logger.debug(f"Skipped (duplicate or error): {art.get('url')} — {e}")
+            logger.exception(f"[{src.source}] Ingest failed: {e}")
+            results[src.language] = f"FAILED ({e.__class__.__name__})"
 
-    logger.info(f"Inserted {len(inserted)} articles, skipped {skipped} duplicates")
-
-    # 8. Summarise articles that are missing a summary
-    articles_to_summarise = database.get_unsummarised_articles()
-    if articles_to_summarise:
-        logger.info(f"Summarising {len(articles_to_summarise)} unsummarised articles with DeepSeek...")
+    # Summarise every article still missing a summary, in its own language
+    to_summarise = database.get_unsummarised_articles()
+    if to_summarise:
+        logger.info(f"Summarising {len(to_summarise)} articles with DeepSeek...")
         stats = summariser.summarise_batch(
-            articles=articles_to_summarise,
+            articles=to_summarise,
             update_fn=database.update_summary,
             delay_seconds=0.5,
         )
-        logger.info(
-            f"Summarisation complete: {stats['success']} succeeded, "
-            f"{stats['failed']} failed"
-        )
+        logger.info(f"Summarisation: {stats['success']} succeeded, {stats['failed']} failed")
     else:
         logger.info("All articles already have summaries.")
-        stats = {"success": 0, "failed": 0}
 
-    # 9. Embed articles that have summaries but no embedding yet (PostgreSQL only)
+    # Embed English articles for the chat's semantic search (PostgreSQL only)
     if database.USE_PG:
-        articles_to_embed = database.get_articles_without_embedding()
-        if articles_to_embed:
-            logger.info(f"Embedding {len(articles_to_embed)} articles with OpenAI...")
-            texts = [f"{a['title']}. {a['summary']}" for a in articles_to_embed]
+        to_embed = database.get_articles_without_embedding()
+        if to_embed:
+            logger.info(f"Embedding {len(to_embed)} articles with OpenAI...")
+            texts = [f"{a['title']}. {a['summary']}" for a in to_embed]
             try:
                 vectors = summariser.embed_texts(texts)
-                for art, vec in zip(articles_to_embed, vectors):
+                for art, vec in zip(to_embed, vectors):
                     database.update_embedding(art["id"], vec)
-                logger.info(f"Embedded {len(articles_to_embed)} articles.")
+                logger.info(f"Embedded {len(to_embed)} articles.")
             except Exception as e:
                 logger.error(f"Embedding failed: {e}")
-        else:
-            logger.info("All articles already have embeddings.")
 
-    # 10. Final summary
     elapsed = time.time() - start
-    total_in_db = database.get_article_count(days=7)
     logger.info("=" * 60)
-    logger.info(
-        f"DONE in {elapsed:.1f}s | "
-        f"Scraped: {len(raw_articles)} | "
-        f"Senior-relevant: {len(senior_articles)} | "
-        f"Inserted: {len(inserted)} | "
-        f"Total in DB (7d): {total_in_db}"
-    )
+    logger.info(f"DONE in {elapsed:.1f}s | " + " | ".join(f"{k}: {v}" for k, v in results.items()))
     logger.info("=" * 60)
+
+    if results and all(v.startswith("FAILED") for v in results.values()):
+        sys.exit(1)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Fetch senior-relevant news for each language.")
+    parser.add_argument("--lang", nargs="+", choices=LANGUAGE_CODES, default=LANGUAGE_CODES,
+                        help="News languages to fetch (default: all)")
+    main(parser.parse_args().lang)

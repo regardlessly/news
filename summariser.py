@@ -17,8 +17,35 @@ SUMMARISE_PROMPT = (
     "Summarise the following news article in 2-3 concise sentences. "
     "Focus on: what happened, who is involved, and why it matters. "
     "Do not start with 'This article' or 'The article'. Write directly. "
-    "Keep it under 80 words.\n\nTitle: {title}\n\nArticle:\n{text}"
+    "Keep it under {length}.\n\nTitle: {title}\n\nArticle:\n{text}"
 )
+
+# Summaries stay in the article's own language: each news language comes from
+# its own publisher and is never translated.
+LANGUAGE_NAMES = {"en": "English", "zh": "Simplified Chinese", "ms": "Malay", "ta": "Tamil"}
+SUMMARY_LENGTH = {"en": "80 words", "zh": "120 Chinese characters", "ms": "80 words", "ta": "60 words"}
+
+LANGUAGE_RULE = (
+    "\n\nWrite the summary in {language}, the language of the article. "
+    "Do not translate it into any other language."
+)
+
+# Premium articles: only the publisher's public teaser is available.
+TEASER_RULE = (
+    "\n\nThe article text above is only the publisher's short public teaser. "
+    "Summarise only what it says; do not add facts or guess at the rest."
+)
+
+
+def build_summary_prompt(title: str, text: str, language: str = "en", is_premium: bool = False) -> str:
+    prompt = SUMMARISE_PROMPT.format(
+        title=title, text=text, length=SUMMARY_LENGTH.get(language, "80 words"),
+    )
+    if language != "en":
+        prompt += LANGUAGE_RULE.format(language=LANGUAGE_NAMES.get(language, language))
+    if is_premium:
+        prompt += TEASER_RULE
+    return prompt
 
 
 def get_client() -> OpenAI:
@@ -62,12 +89,15 @@ def summarise_article(
     title: str,
     full_text: str,
     max_text_chars: int = 4000,
+    language: str = "en",
+    is_premium: bool = False,
 ) -> Optional[str]:
     """
-    Summarise a single article. Returns summary string or None on failure.
+    Summarise a single article in its own language.
+    Returns summary string or None on failure.
     """
     text = full_text[:max_text_chars]
-    prompt = SUMMARISE_PROMPT.format(title=title, text=text)
+    prompt = build_summary_prompt(title, text, language=language, is_premium=is_premium)
 
     try:
         client = get_client()
@@ -75,7 +105,7 @@ def summarise_article(
             model="deepseek-chat",
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
-            max_tokens=200,
+            max_tokens=400,  # Tamil and Chinese use more tokens per word
         )
         summary = response.choices[0].message.content.strip()
         return summary
@@ -89,7 +119,7 @@ def summarise_article(
                 model="deepseek-chat",
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.3,
-                max_tokens=200,
+                max_tokens=400,
             )
             return response.choices[0].message.content.strip()
         except Exception as e:
@@ -111,7 +141,8 @@ SENIOR_SELECT_PROMPT = (
     "Seniors care about: health, healthcare, cost of living, government policies, "
     "CPF/retirement/pensions, housing (HDB), community events, family, social services, "
     "transport, safety, Singapore local news, and major world events that affect daily life.\n"
-    "Skip: celebrity gossip, gaming, youth trends, nightlife, extreme sports.\n\n"
+    "Skip: celebrity gossip, gaming, youth trends, nightlife, extreme sports.\n"
+    "Titles may be in English, Chinese, Malay or Tamil; judge them in their own language.\n\n"
     "Reply with ONLY a JSON array of the selected article numbers (1-based), e.g. [1,3,5,7,9,11,13,15,17,20]. "
     "No explanation, no text, just the JSON array."
 )
@@ -400,6 +431,8 @@ def summarise_batch(
         summary = summarise_article(
             title=art["title"],
             full_text=art.get("full_text", ""),
+            language=art.get("language") or "en",
+            is_premium=bool(art.get("is_premium")),
         )
         if summary:
             update_fn(art["id"], summary)
