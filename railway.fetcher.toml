@@ -1,0 +1,17 @@
+# Daily news fetcher — a second Railway service built from this same repo.
+#
+# Setup: create a service from this repo, set its config file path
+# (Settings → Config-as-code) to /railway.fetcher.toml, and give it the same
+# variables as the web service (DATABASE_URL, DEEPSEEK_API_KEY, OPENAI_API_KEY).
+#
+# Railway cron runs in UTC: 21:00 UTC = 05:00 SGT, so every language's news is
+# ready before seniors wake up. A full run (4 publishers, 10 s crawl delay)
+# takes roughly 30-40 minutes.
+
+[build]
+builder = "nixpacks"
+
+[deploy]
+startCommand = "python fetch_news.py"
+cronSchedule = "0 21 * * *"
+restartPolicyType = "NEVER"

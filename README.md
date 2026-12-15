@@ -1,6 +1,6 @@
-# CNA News — 3 Apps
+# Senior News — 3 Apps
 
-Three standalone apps that scrape, display, and let you chat with Channel NewsAsia news.
+Three standalone apps that scrape, display, and let you chat with Singapore news: CNA, Lianhe Zaobao, Berita Harian and Tamil Murasu.
 
 ## Apps
 
@@ -35,7 +35,8 @@ cp .env.example .env
 
 **Step 1 — Fetch news** (run once, then schedule daily):
 ```bash
-python fetch_news.py
+python fetch_news.py               # every news language
+python fetch_news.py --lang zh ms  # only these
 ```
 
 **Step 2 — View news:**
@@ -50,21 +51,40 @@ python chat_server.py
 # Open http://localhost:8002
 ```
 
-## Scheduling (macOS/Linux)
+## News languages
 
-Add to crontab (`crontab -e`) to run the fetcher every morning at 7 AM SGT:
-```
-0 23 * * * cd /path/to/project && /path/to/.venv/bin/python fetch_news.py >> fetch.log 2>&1
-```
-(7 AM SGT = 23:00 UTC the previous day)
+Each news language comes from its own publisher — nothing is machine-translated
+(see `sources.py`):
 
-## Sections Scraped
-- Homepage (Top Stories)
-- Singapore
-- Asia
-- World
-- Business
-- Sport
+| `lang` | Publisher | How it is pulled |
+|---|---|---|
+| `en` | CNA | Section pages (Top Stories, Singapore, Asia, World, Business, Sport) |
+| `zh` | Lianhe Zaobao | Google News sitemap (`googlenews.xml`) + article JSON-LD |
+| `ms` | Berita Harian | same |
+| `ta` | Tamil Murasu | same |
+
+- The senior filter picks from titles first, so only the chosen pages are fetched.
+- Summaries are written in the article's own language (2-3 sentences).
+- Premium (subscriber-only) articles keep only what the publisher shows everyone:
+  headline, its public teaser and image. `is_premium: true` tells the app to show
+  headline + summary, with Read more opening the publisher's site.
+- Page fetches wait 10 s, as the sites' robots.txt asks (`CRAWL_DELAY_SECONDS`).
+- Tuning: `SPH_PER_SECTION` (default 10), `SPH_LOOKBACK_HOURS` (default 30).
+
+Mobile API: every `/api/mobile/*` endpoint takes `?lang=en|zh|ms|ta` (default `en`);
+`GET /api/mobile/languages` lists the languages with their publishers. The
+digest serves each language's latest daily pull; `meta.ready` is `false` while a
+language has no news yet. The web viewer and chat stay English (CNA).
+
+## Scheduling
+
+On Railway the fetcher is its own cron service — see `railway.fetcher.toml`
+(05:00 SGT daily).
+
+Locally, add to crontab (`crontab -e`) — 5 AM SGT = 21:00 UTC:
+```
+0 21 * * * cd /path/to/project && /path/to/.venv/bin/python fetch_news.py >> fetch.log 2>&1
+```
 
 ## Data Retention
 Articles older than 7 days are automatically deleted each time `fetch_news.py` runs.

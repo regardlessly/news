@@ -1,8 +1,14 @@
 """
-Flutter Mobile API — REST endpoints for the CNA Senior News Flutter app.
+Flutter Mobile API — REST endpoints for the Senior News Flutter apps.
 
 All articles are pre-filtered at ingestion for senior relevance (health,
 CPF/retirement, HDB, cost of living, transport, safety, community events).
+
+News languages: every endpoint takes `lang` (en, zh, ms, ta; default en).
+Each language comes from its own publisher — CNA, Lianhe Zaobao, Berita
+Harian, Tamil Murasu — and is never machine-translated. The news language is
+the senior's own choice, independent of the app language. GET /languages lists
+them with their publishers for the app's language picker.
 
 Mounted at /api/mobile/* in server.py.
 All responses use a consistent envelope: {"data": ..., "meta": {...}}
@@ -17,6 +23,7 @@ from pydantic import BaseModel, Field
 from typing import Optional, List
 
 import database
+import sources
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +34,28 @@ router = APIRouter(prefix="/api/mobile", tags=["Flutter Mobile API"])
 # Response models (drives the OpenAPI schema)
 # ---------------------------------------------------------------------------
 
+LangQuery = Query(
+    sources.DEFAULT_LANGUAGE,
+    pattern="^(" + "|".join(sources.LANGUAGE_CODES) + ")$",
+    description="News language: " + ", ".join(
+        f"{s.language} ({s.name})" for s in sources.SOURCES),
+)
+
+
+class LanguageInfo(BaseModel):
+    language: str = Field(..., example="zh")
+    language_label: str = Field(..., example="Chinese")
+    language_native: str = Field(..., example="中文")
+    source: str = Field(..., example="zaobao")
+    source_name: str = Field(..., example="Lianhe Zaobao")
+    source_url: str = Field(..., example="https://www.zaobao.com.sg")
+
+
+class LanguagesResponse(BaseModel):
+    data: List[LanguageInfo]
+    meta: dict = Field(default_factory=dict)
+
+
 class ArticleSummary(BaseModel):
     id: int = Field(..., example=42)
     url: str = Field(..., example="https://www.channelnewsasia.com/singapore/...")
@@ -35,6 +64,10 @@ class ArticleSummary(BaseModel):
     summary: Optional[str] = Field(None, example="The government unveiled...")
     published_at: Optional[str] = Field(None, example="2026-03-16T08:00:00")
     scraped_at: Optional[str] = Field(None, example="2026-03-16T09:15:00")
+    language: str = Field("en", example="en")
+    source: str = Field("cna", example="cna")
+    is_premium: bool = Field(False, description="Subscriber-only at the publisher: show headline and summary; Read more opens the publisher's site.")
+    image_url: Optional[str] = Field(None, example="https://cassette.sphdigital.com.sg/image/...")
 
 
 class ArticleDetail(ArticleSummary):
@@ -91,6 +124,8 @@ class DigestArticle(BaseModel):
     summary: str = Field("", example="The government unveiled...")
     url: str = Field(..., example="https://www.channelnewsasia.com/singapore/...")
     published_at: Optional[str] = Field(None, example="2026-03-16T08:00:00")
+    is_premium: bool = Field(False, example=False)
+    image_url: Optional[str] = Field(None, example="https://cassette.sphdigital.com.sg/image/...")
 
 
 class DigestGroup(BaseModel):
@@ -101,6 +136,15 @@ class DigestGroup(BaseModel):
 
 class DigestMeta(BaseModel):
     total: int = Field(..., example=120)
+    ready: bool = Field(True, description="False until this language has a digest: show \"Preparing … news\" and keep showing English meanwhile.")
+    building: bool = Field(False)
+    built_at: Optional[str] = Field(None, example="2026-12-15T22:05:00+00:00")
+    language: str = Field("en", example="zh")
+    language_label: str = Field("English", example="Chinese")
+    language_native: str = Field("English", example="中文")
+    source: str = Field("cna", example="zaobao")
+    source_name: str = Field("CNA", example="Lianhe Zaobao")
+    source_url: str = Field("https://www.channelnewsasia.com", example="https://www.zaobao.com.sg")
 
 
 class DigestResponse(BaseModel):
@@ -142,12 +186,14 @@ def list_articles(
     days: int = Query(1, ge=1, le=7, description="Look back N days"),
     limit: int = Query(30, ge=1, le=100, description="Max articles to return"),
     offset: int = Query(0, ge=0, description="Pagination offset"),
+    lang: str = LangQuery,
 ):
     articles = database.get_articles(
         section=section if section and section != "all" else None,
         days=days,
         limit=limit,
         offset=offset,
+        language=lang,
     )
     return _envelope(articles, count=len(articles), limit=limit, offset=offset)
 
@@ -176,8 +222,9 @@ def search_articles(
     q: str = Query(..., min_length=1, description="Search query"),
     days: int = Query(7, ge=1, le=30, description="Search window in days"),
     limit: int = Query(20, ge=1, le=50, description="Max results"),
+    lang: str = LangQuery,
 ):
-    results = database.search_articles(query=q, days=days, limit=limit)
+    results = database.search_articles(query=q, days=days, limit=limit, language=lang)
     return _envelope(results, query=q, count=len(results))
 
 
@@ -187,89 +234,119 @@ def search_articles(
     summary="List sections",
     description="Available news sections with today's article counts. Use for tab/filter UI.",
 )
-def get_sections():
-    return _envelope(database.get_sections_summary())
+def get_sections(lang: str = LangQuery):
+    return _envelope(database.get_sections_summary(language=lang))
+
+
+@router.get(
+    "/languages",
+    response_model=LanguagesResponse,
+    summary="List news languages",
+    description="News languages with the publisher that supplies each one, for the app's news language picker.",
+)
+def get_languages():
+    return _envelope([sources.source_info(s) for s in sources.SOURCES],
+                     default=sources.DEFAULT_LANGUAGE)
 
 
 # ---------------------------------------------------------------------------
-# Mobile digest cache — pre-built in background, refreshed hourly
+# Mobile digest cache — one per language, pre-built in background, refreshed hourly
 # ---------------------------------------------------------------------------
 
-_SECTION_ORDER  = ["singapore", "asia", "world", "business", "sport"]
-_SECTION_LABELS = {
-    "singapore": "Singapore", "asia": "Asia", "world": "World",
-    "business": "Business", "sport": "Sport",
-}
+def _empty_cache() -> dict:
+    return {"groups": [], "total": 0, "ready": False, "built_at": None}
 
-_mobile_digest_cache: dict = {
-    "groups":   [],
-    "total":    0,
-    "ready":    False,
-    "building": False,
-    "built_at": None,
-}
+
+_mobile_digest_cache: dict = {lang: _empty_cache() for lang in sources.LANGUAGE_CODES}
+_mobile_cache_building = False
 _mobile_cache_lock = threading.Lock()
 
 
-def _build_mobile_digest(days: int = 1) -> dict:
-    """Build digest from DB — articles are already senior-filtered at ingestion time."""
-    articles = database.get_articles(section=None, days=days, limit=200, offset=0)
+def _build_mobile_digest(language: str) -> dict:
+    """Group the language's latest daily pull by section (articles are already
+    senior-filtered and summarised at ingestion — no AI calls here)."""
+    articles = database.get_latest_batch(language=language, hours=24, limit=200)
 
     raw_groups: dict = {}
     for art in articles:
         s = (art.get("section") or "other").lower()
         raw_groups.setdefault(s, []).append(art)
 
-    result = []
-    ordered = [s for s in _SECTION_ORDER if s in raw_groups]
-    extra = [s for s in raw_groups if s not in _SECTION_ORDER]
+    ordered = [s for s in sources.SECTION_ORDER if s in raw_groups]
+    extra = [s for s in raw_groups if s not in sources.SECTION_ORDER]
 
+    result = []
     for s in ordered + extra:
-        label = _SECTION_LABELS.get(s, s.title())
         digest_articles = [{
             "id":           art["id"],
             "title":        art["title"],
             "summary":      art.get("summary") or "",
             "url":          art["url"],
             "published_at": art.get("published_at"),
+            "is_premium":   bool(art.get("is_premium")),
+            "image_url":    art.get("image_url"),
         } for art in raw_groups[s]]
-
         if digest_articles:
-            result.append({"section": s, "label": label, "articles": digest_articles})
+            result.append({
+                "section": s,
+                "label": sources.SECTION_LABELS.get(s, s.title()),
+                "articles": digest_articles,
+            })
 
     total = sum(len(g["articles"]) for g in result)
     return {"groups": result, "total": total}
 
 
-def _refresh_mobile_digest():
-    """Build the mobile digest cache, skip if already building."""
-    with _mobile_cache_lock:
-        if _mobile_digest_cache["building"]:
-            return
-        _mobile_digest_cache["building"] = True
+def _refresh_mobile_digest() -> list:
+    """Rebuild every language's digest; skip if a rebuild is already running.
 
+    Returns the languages whose build failed.
+    """
+    global _mobile_cache_building
+    with _mobile_cache_lock:
+        if _mobile_cache_building:
+            return []
+        _mobile_cache_building = True
+
+    failed = []
     try:
-        logger.info("Building mobile digest cache...")
-        payload = _build_mobile_digest(days=1)
-        with _mobile_cache_lock:
-            _mobile_digest_cache["groups"]   = payload["groups"]
-            _mobile_digest_cache["total"]    = payload["total"]
-            _mobile_digest_cache["ready"]    = True
-            _mobile_digest_cache["built_at"] = datetime.now(timezone.utc).isoformat()
-        logger.info(f"Mobile digest cache ready — {len(payload['groups'])} sections, {payload['total']} articles.")
-    except Exception as e:
-        logger.error(f"Mobile digest cache build failed: {e}")
+        for lang in sources.LANGUAGE_CODES:
+            try:
+                payload = _build_mobile_digest(lang)
+            except Exception as e:
+                logger.error(f"Mobile digest cache build failed for '{lang}': {e}")
+                failed.append(lang)
+                continue
+            with _mobile_cache_lock:
+                _mobile_digest_cache[lang] = {
+                    "groups":   payload["groups"],
+                    "total":    payload["total"],
+                    # A language with nothing pulled yet is "preparing".
+                    "ready":    payload["total"] > 0,
+                    "built_at": datetime.now(timezone.utc).isoformat(),
+                }
+            logger.info(f"Mobile digest cache [{lang}] — {len(payload['groups'])} sections, {payload['total']} articles.")
     finally:
         with _mobile_cache_lock:
-            _mobile_digest_cache["building"] = False
+            _mobile_cache_building = False
+    return failed
 
 
 def _mobile_digest_loop():
-    """Refresh cache on startup, then every 60 minutes."""
-    _refresh_mobile_digest()
+    """Refresh cache on startup, then every 60 minutes.
+
+    This thread starts when the module is imported, which can be before the
+    server has run init_db(), so it makes sure the schema (including the
+    language columns) is there first. A failed language is retried after a
+    minute instead of an hour.
+    """
+    try:
+        database.init_db()
+    except Exception as e:
+        logger.error(f"Mobile digest: init_db failed: {e}")
     while True:
-        time.sleep(3600)
-        _refresh_mobile_digest()
+        failed = _refresh_mobile_digest()
+        time.sleep(60 if failed else 3600)
 
 
 # Start background thread
@@ -281,16 +358,25 @@ _mobile_bg.start()
     "/digest",
     response_model=DigestResponse,
     summary="Get senior news digest",
-    description="Senior-relevant articles grouped by section (Singapore, Asia, World, Business, Sport). Pre-built in background cache for instant response, refreshes hourly. Articles are pre-filtered at ingestion — no AI calls at request time.",
+    description=(
+        "Senior-relevant articles in the chosen news language, grouped by section "
+        "(Singapore, Asia, World, Business, Sport, Lifestyle), from that language's "
+        "latest daily pull. Served from a background cache refreshed hourly — no AI "
+        "calls at request time. meta.ready is false while a language has no news yet; "
+        "meta names the publisher."
+    ),
 )
-def get_digest():
+def get_digest(lang: str = LangQuery):
+    info = sources.source_info(sources.get_source(lang))
     with _mobile_cache_lock:
-        if not _mobile_digest_cache["ready"]:
-            return _envelope([], total=0, ready=False, building=_mobile_digest_cache["building"])
+        cache = _mobile_digest_cache[lang]
         return _envelope(
-            _mobile_digest_cache["groups"],
-            total=_mobile_digest_cache["total"],
-            built_at=_mobile_digest_cache["built_at"],
+            cache["groups"],
+            total=cache["total"],
+            ready=cache["ready"],
+            building=_mobile_cache_building,
+            built_at=cache["built_at"],
+            **info,
         )
 
 
@@ -305,4 +391,6 @@ def get_status():
         "articles_today": database.get_article_count(days=1),
         "articles_week":  database.get_article_count(days=7),
         "last_scraped":   database.get_last_scraped(),
+    }, last_scraped_by_language={
+        lang: database.get_last_scraped(language=lang) for lang in sources.LANGUAGE_CODES
     })

@@ -146,6 +146,8 @@ def init_db() -> None:
                 CREATE INDEX IF NOT EXISTS idx_chat_created ON chat_history(created_at);
             """)
 
+    _migrate_language_columns()
+
     # --- Block 2: pgvector (optional — separate connection so failure doesn't affect Block 1) ---
     if USE_PG:
         global PGVECTOR_AVAILABLE
@@ -173,6 +175,49 @@ def init_db() -> None:
             logger.warning(f"pgvector not available, using keyword search: {e}")
 
 
+# Columns added for multi-language news. Rows stored before them are CNA
+# English articles, which is exactly what the defaults say.
+_LANGUAGE_COLUMNS = [
+    ("language",   "TEXT NOT NULL DEFAULT 'en'"),
+    ("source",     "TEXT NOT NULL DEFAULT 'cna'"),
+    ("is_premium", "BOOLEAN NOT NULL DEFAULT FALSE"),
+    ("image_url",  "TEXT"),
+]
+
+
+def _migrate_language_columns() -> None:
+    """Add the multi-language columns to an existing articles table."""
+    with get_conn() as conn:
+        cur = conn.cursor()
+        if USE_PG:
+            for name, decl in _LANGUAGE_COLUMNS:
+                cur.execute(f"ALTER TABLE articles ADD COLUMN IF NOT EXISTS {name} {decl}")
+        else:
+            cur.execute("PRAGMA table_info(articles)")
+            existing = {row[1] for row in cur.fetchall()}
+            for name, decl in _LANGUAGE_COLUMNS:
+                if name not in existing:
+                    # SQLite has no BOOLEAN; 0/1 in an INTEGER column.
+                    cur.execute(f"ALTER TABLE articles ADD COLUMN {name} {decl.replace('BOOLEAN', 'INTEGER').replace('FALSE', '0')}")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_articles_language ON articles(language, scraped_at)")
+
+
+def _lang_clause(language: Optional[str], params: list, column: str = "language") -> str:
+    """SQL fragment that limits rows to one language (None = every language)."""
+    if not language:
+        return ""
+    params.append(language)
+    return f"AND {column} = {_ph()}"
+
+
+def _normalise(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """SQLite returns is_premium as 0/1; the API promises a bool."""
+    for row in rows:
+        if "is_premium" in row and row["is_premium"] is not None:
+            row["is_premium"] = bool(row["is_premium"])
+    return rows
+
+
 # ---------------------------------------------------------------------------
 # Articles
 # ---------------------------------------------------------------------------
@@ -193,22 +238,30 @@ def insert_article(
     full_text: str,
     published_at: Optional[str] = None,
     summary: Optional[str] = None,
+    language: str = "en",
+    source: str = "cna",
+    is_premium: bool = False,
+    image_url: Optional[str] = None,
 ) -> int:
     """Insert a new article; return its id. Raises on duplicate url."""
+    values = (url, title, section, full_text, published_at, summary,
+              language, source, is_premium, image_url)
     with get_conn() as conn:
         cur = conn.cursor()
         if USE_PG:
             cur.execute(
-                """INSERT INTO articles (url, title, section, full_text, published_at, summary)
-                   VALUES (%s, %s, %s, %s, %s, %s) RETURNING id""",
-                (url, title, section, full_text, published_at, summary),
+                """INSERT INTO articles (url, title, section, full_text, published_at, summary,
+                                         language, source, is_premium, image_url)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+                values,
             )
             return cur.fetchone()[0]
         else:
             cur.execute(
-                """INSERT INTO articles (url, title, section, full_text, published_at, summary)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (url, title, section, full_text, published_at, summary),
+                """INSERT INTO articles (url, title, section, full_text, published_at, summary,
+                                         language, source, is_premium, image_url)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                values,
             )
             return cur.lastrowid
 
@@ -224,13 +277,20 @@ def update_summary(article_id: int, summary: str) -> None:
         )
 
 
+_LIST_COLUMNS = ("id, url, title, section, summary, published_at, scraped_at, "
+                 "language, source, is_premium, image_url")
+
+
 def get_articles(
     section: Optional[str] = None,
     days: int = 1,
     limit: int = 100,
     offset: int = 0,
+    language: Optional[str] = "en",
 ) -> List[Dict[str, Any]]:
-    """Return articles from the last `days` days, newest first."""
+    """Return articles from the last `days` days, newest first.
+    `language` defaults to English so the viewer and chat keep serving CNA;
+    pass None for every language."""
     with get_conn() as conn:
         cur = conn.cursor()
         if USE_PG:
@@ -239,12 +299,13 @@ def get_articles(
             if section and section != "all":
                 section_clause = "AND section = %s"
                 params.append(section)
+            lang_clause = _lang_clause(language, params)
             params += [limit, offset]
             cur.execute(
-                f"""SELECT id, url, title, section, summary, published_at, scraped_at
+                f"""SELECT {_LIST_COLUMNS}
                     FROM articles
                     WHERE scraped_at >= NOW() - (%s || ' days')::INTERVAL
-                    {section_clause}
+                    {section_clause} {lang_clause}
                     ORDER BY published_at DESC, scraped_at DESC
                     LIMIT %s OFFSET %s""",
                 params,
@@ -255,17 +316,53 @@ def get_articles(
             if section and section != "all":
                 section_clause = "AND section = ?"
                 params.append(section)
+            lang_clause = _lang_clause(language, params)
             params += [limit, offset]
             cur.execute(
-                f"""SELECT id, url, title, section, summary, published_at, scraped_at
+                f"""SELECT {_LIST_COLUMNS}
                     FROM articles
                     WHERE scraped_at >= datetime('now', ? || ' days')
-                    {section_clause}
+                    {section_clause} {lang_clause}
                     ORDER BY published_at DESC, scraped_at DESC
                     LIMIT ? OFFSET ?""",
                 params,
             )
-        return _fetchall(cur)
+        return _normalise(_fetchall(cur))
+
+
+def get_latest_batch(language: str, hours: int = 24, limit: int = 200) -> List[Dict[str, Any]]:
+    """
+    Articles of the most recent pull for one language: everything scraped in
+    the `hours` before that language's newest article.
+
+    Anchoring on the newest article rather than on now means the digest never
+    goes empty while the next daily pull is still running, or if one fails.
+    """
+    with get_conn() as conn:
+        cur = conn.cursor()
+        if USE_PG:
+            cur.execute(
+                f"""SELECT {_LIST_COLUMNS}
+                    FROM articles
+                    WHERE language = %s
+                      AND scraped_at >= (SELECT MAX(scraped_at) FROM articles WHERE language = %s)
+                                        - (%s || ' hours')::INTERVAL
+                    ORDER BY published_at DESC, scraped_at DESC
+                    LIMIT %s""",
+                (language, language, str(hours), limit),
+            )
+        else:
+            cur.execute(
+                f"""SELECT {_LIST_COLUMNS}
+                    FROM articles
+                    WHERE language = ?
+                      AND scraped_at >= datetime((SELECT MAX(scraped_at) FROM articles WHERE language = ?),
+                                                 ? || ' hours')
+                    ORDER BY published_at DESC, scraped_at DESC
+                    LIMIT ?""",
+                (language, language, f"-{hours}", limit),
+            )
+        return _normalise(_fetchall(cur))
 
 
 def get_article_by_id(article_id: int) -> Optional[Dict[str, Any]]:
@@ -273,16 +370,28 @@ def get_article_by_id(article_id: int) -> Optional[Dict[str, Any]]:
     ph = _ph()
     with get_conn() as conn:
         cur = conn.cursor()
-        cur.execute(f"SELECT * FROM articles WHERE id = {ph}", (article_id,))
-        return _fetchone(cur)
+        cur.execute(
+            f"""SELECT id, url, title, section, summary, full_text, published_at, scraped_at,
+                       language, source, is_premium, image_url
+                FROM articles WHERE id = {ph}""",
+            (article_id,),
+        )
+        row = _fetchone(cur)
+        return _normalise([row])[0] if row else None
 
 
 def search_articles(
     query: str,
     days: int = 7,
     limit: int = 5,
+    language: Optional[str] = "en",
 ) -> List[Dict[str, Any]]:
-    """Keyword search over title (weight 3) and full_text (weight 1)."""
+    """Keyword search over title (weight 3) and full_text (weight 1).
+
+    English drops stopwords and matches words of 3+ letters. Chinese, Malay and
+    Tamil match the whitespace-separated terms as typed (Chinese queries are
+    usually one term). All terms are bound as parameters.
+    """
     STOPWORDS = {
         "the","a","an","is","was","were","are","be","been","being",
         "what","who","when","where","why","how","tell","me","about",
@@ -293,69 +402,66 @@ def search_articles(
         "i","my","your","please","find","show","give","latest","news",
         "today","yesterday","recent","happened","whats","what's",
     }
-    tokens = [
-        t for t in re.findall(r'\b[a-z]{3,}\b', query.lower())
-        if t not in STOPWORDS
-    ]
+    if language in (None, "en"):
+        tokens = [
+            t for t in re.findall(r'\b[a-z]{3,}\b', query.lower())
+            if t not in STOPWORDS
+        ]
+    else:
+        tokens = [t for t in query.lower().split() if len(t) >= 2]
+    tokens = tokens[:8]
+
+    ph = _ph()
+    if USE_PG:
+        window = "scraped_at >= NOW() - (%s || ' days')::INTERVAL"
+        window_param = str(days)
+    else:
+        window = "scraped_at >= datetime('now', ? || ' days')"
+        window_param = f"-{days}"
+    columns = ("id, url, title, section, summary, full_text, published_at, scraped_at, "
+               "language, source, is_premium, image_url")
 
     with get_conn() as conn:
         cur = conn.cursor()
         if not tokens:
             # Fallback: return recent articles
-            if USE_PG:
-                cur.execute(
-                    """SELECT id, url, title, section, summary, full_text, published_at, scraped_at
-                       FROM articles
-                       WHERE scraped_at >= NOW() - (%s || ' days')::INTERVAL
-                       ORDER BY scraped_at DESC LIMIT %s""",
-                    [str(days), limit],
-                )
-            else:
-                cur.execute(
-                    """SELECT id, url, title, section, summary, full_text, published_at, scraped_at
-                       FROM articles
-                       WHERE scraped_at >= datetime('now', ? || ' days')
-                       ORDER BY scraped_at DESC LIMIT ?""",
-                    [f"-{days}", limit],
-                )
-            return _fetchall(cur)
+            params: list = [window_param]
+            lang_clause = _lang_clause(language, params)
+            params.append(limit)
+            cur.execute(
+                f"""SELECT {columns} FROM articles
+                    WHERE {window} {lang_clause}
+                    ORDER BY scraped_at DESC LIMIT {ph}""",
+                params,
+            )
+            return _normalise(_fetchall(cur))
 
-        # Build scoring query — tokens are validated [a-z]{3,} so safe to interpolate
-        score_parts = []
-        where_parts = []
+        score_parts, where_parts = [], []
+        score_params: list = []
+        where_params: list = []
         for token in tokens:
+            like = f"%{token}%"
             score_parts += [
-                f"CASE WHEN LOWER(title) LIKE '%{token}%' THEN 3 ELSE 0 END",
-                f"CASE WHEN LOWER(full_text) LIKE '%{token}%' THEN 1 ELSE 0 END",
+                f"CASE WHEN LOWER(title) LIKE {ph} THEN 3 ELSE 0 END",
+                f"CASE WHEN LOWER(full_text) LIKE {ph} THEN 1 ELSE 0 END",
             ]
-            where_parts.append(
-                f"(LOWER(title) LIKE '%{token}%' OR LOWER(full_text) LIKE '%{token}%')"
-            )
+            score_params += [like, like]
+            where_parts.append(f"(LOWER(title) LIKE {ph} OR LOWER(full_text) LIKE {ph})")
+            where_params += [like, like]
 
-        score_expr = " + ".join(score_parts)
-        where_expr = " OR ".join(where_parts)
-
-        if USE_PG:
-            cur.execute(
-                f"""SELECT id, url, title, section, summary, full_text, published_at, scraped_at,
-                           ({score_expr}) AS relevance_score
-                    FROM articles
-                    WHERE scraped_at >= NOW() - ('{days} days')::INTERVAL
-                      AND ({where_expr})
-                    ORDER BY relevance_score DESC, published_at DESC
-                    LIMIT {limit}"""
-            )
-        else:
-            cur.execute(
-                f"""SELECT id, url, title, section, summary, full_text, published_at, scraped_at,
-                           ({score_expr}) AS relevance_score
-                    FROM articles
-                    WHERE scraped_at >= datetime('now', '-{days} days')
-                      AND ({where_expr})
-                    ORDER BY relevance_score DESC, published_at DESC
-                    LIMIT {limit}"""
-            )
-        return _fetchall(cur)
+        params = score_params + [window_param]
+        lang_clause = _lang_clause(language, params)
+        params += where_params + [limit]
+        cur.execute(
+            f"""SELECT {columns}, ({" + ".join(score_parts)}) AS relevance_score
+                FROM articles
+                WHERE {window} {lang_clause}
+                  AND ({" OR ".join(where_parts)})
+                ORDER BY relevance_score DESC, published_at DESC
+                LIMIT {ph}""",
+            params,
+        )
+        return _normalise(_fetchall(cur))
 
 
 def delete_old_articles(days: int = 7) -> int:
@@ -388,7 +494,8 @@ def get_all_urls() -> set:
 
 
 def get_article_index(days: int = 7, limit: int = 200) -> List[Dict[str, Any]]:
-    """Return lightweight article list (id, title, section, summary) for the past N days."""
+    """Return lightweight article list (id, title, section, summary) for the past N days.
+    English only: it feeds the English chat."""
     with get_conn() as conn:
         cur = conn.cursor()
         if USE_PG:
@@ -396,6 +503,7 @@ def get_article_index(days: int = 7, limit: int = 200) -> List[Dict[str, Any]]:
                 """SELECT id, title, section, summary, published_at
                    FROM articles
                    WHERE scraped_at >= NOW() - (%s || ' days')::INTERVAL
+                     AND language = 'en'
                    ORDER BY published_at DESC, scraped_at DESC
                    LIMIT %s""",
                 [str(days), limit],
@@ -405,6 +513,7 @@ def get_article_index(days: int = 7, limit: int = 200) -> List[Dict[str, Any]]:
                 """SELECT id, title, section, summary, published_at
                    FROM articles
                    WHERE scraped_at >= datetime('now', ? || ' days')
+                     AND language = 'en'
                    ORDER BY published_at DESC, scraped_at DESC
                    LIMIT ?""",
                 [f"-{days}", limit],
@@ -437,8 +546,9 @@ def search_articles_semantic(
         cur.execute(
             f"""SELECT id, url, title, section, summary, full_text, published_at, scraped_at
                 FROM articles
-                WHERE scraped_at >= NOW() - ('{days} days')::INTERVAL
+                WHERE scraped_at >= NOW() - ('{int(days)} days')::INTERVAL
                   AND embedding IS NOT NULL
+                  AND language = 'en'
                 ORDER BY embedding <=> %s
                 LIMIT %s""",
             (query_embedding, limit),
@@ -456,6 +566,7 @@ def get_articles_without_embedding(limit: int = 500) -> List[Dict[str, Any]]:
             """SELECT id, title, summary FROM articles
                WHERE summary IS NOT NULL AND summary != ''
                  AND embedding IS NULL
+                 AND language = 'en'
                ORDER BY scraped_at DESC
                LIMIT %s""",
             (limit,),
@@ -469,13 +580,13 @@ def get_unsummarised_articles(limit: int = 500) -> List[Dict[str, Any]]:
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute(
-            f"""SELECT id, title, full_text FROM articles
+            f"""SELECT id, title, full_text, language, is_premium FROM articles
                WHERE summary IS NULL OR summary = ''
                ORDER BY scraped_at DESC
                LIMIT {ph}""",
             (limit,),
         )
-        return _fetchall(cur)
+        return _normalise(_fetchall(cur))
 
 
 def get_article_count(days: int = 1) -> int:
@@ -496,40 +607,37 @@ def get_article_count(days: int = 1) -> int:
         return (row[0] if USE_PG else row["n"]) if row else 0
 
 
-def get_last_scraped() -> Optional[str]:
-    """Return the most recent scraped_at timestamp as a string."""
+def get_last_scraped(language: Optional[str] = None) -> Optional[str]:
+    """Return the most recent scraped_at timestamp as a string
+    (for one language, or for all when language is None)."""
     with get_conn() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT MAX(scraped_at) FROM articles")
+        params: list = []
+        clause = _lang_clause(language, params).replace("AND", "WHERE", 1)
+        cur.execute(f"SELECT MAX(scraped_at) FROM articles {clause}", params)
         row = cur.fetchone()
         val = row[0] if row else None
         return str(val) if val else None
 
 
-def get_sections_summary() -> List[Dict[str, Any]]:
+def get_sections_summary(language: Optional[str] = "en") -> List[Dict[str, Any]]:
     """Return section counts and latest article date (today only)."""
+    params: list = []
+    lang_clause = _lang_clause(language, params)
+    window = ("scraped_at >= NOW() - '1 day'::INTERVAL" if USE_PG
+              else "scraped_at >= datetime('now', '-1 days')")
     with get_conn() as conn:
         cur = conn.cursor()
-        if USE_PG:
-            cur.execute(
-                """SELECT section,
-                          COUNT(*) AS count,
-                          MAX(scraped_at) AS latest
-                   FROM articles
-                   WHERE scraped_at >= NOW() - '1 day'::INTERVAL
-                   GROUP BY section
-                   ORDER BY count DESC"""
-            )
-        else:
-            cur.execute(
-                """SELECT section,
-                          COUNT(*) AS count,
-                          MAX(scraped_at) AS latest
-                   FROM articles
-                   WHERE scraped_at >= datetime('now', '-1 days')
-                   GROUP BY section
-                   ORDER BY count DESC"""
-            )
+        cur.execute(
+            f"""SELECT section,
+                       COUNT(*) AS count,
+                       MAX(scraped_at) AS latest
+                FROM articles
+                WHERE {window} {lang_clause}
+                GROUP BY section
+                ORDER BY count DESC""",
+            params,
+        )
         return _fetchall(cur)
 
 

@@ -2,6 +2,7 @@
 CNA (Channel NewsAsia) scraper.
 Scrapes article links from section pages and parses article content.
 """
+import os
 import re
 import json
 import time
@@ -38,7 +39,8 @@ HEADERS = {
 }
 
 REQUEST_TIMEOUT = 20
-INTER_REQUEST_DELAY = 1.2  # seconds between page fetches
+# Seconds between page fetches. CNA's robots.txt asks for Crawl-delay: 10.
+INTER_REQUEST_DELAY = float(os.environ.get("CRAWL_DELAY_SECONDS", "10"))
 
 # Paths to skip — videos, podcasts, topic pages, etc.
 SKIP_PREFIXES = (
@@ -185,10 +187,11 @@ def parse_article_page(url: str) -> Optional[Dict[str, Any]]:
     if content_section:
         text_long = content_section.find("div", class_="text-long")
         if text_long:
+            # Join inline text without stripping: get_text(strip=True) glued
+            # words around links together ("arecent incidentinvolving").
             paragraphs = [
-                p.get_text(strip=True)
-                for p in text_long.find_all("p")
-                if len(p.get_text(strip=True)) > 30
+                t for t in (" ".join(p.get_text().split()) for p in text_long.find_all("p"))
+                if len(t) > 30
             ]
             full_text = "\n\n".join(paragraphs)
 
@@ -201,9 +204,8 @@ def parse_article_page(url: str) -> Optional[Dict[str, Any]]:
             el = soup.find("div", **selector)
             if el:
                 paragraphs = [
-                    p.get_text(strip=True)
-                    for p in el.find_all("p")
-                    if len(p.get_text(strip=True)) > 30
+                    t for t in (" ".join(p.get_text().split()) for p in el.find_all("p"))
+                    if len(t) > 30
                 ]
                 if paragraphs:
                     full_text = "\n\n".join(paragraphs)
@@ -219,19 +221,24 @@ def parse_article_page(url: str) -> Optional[Dict[str, Any]]:
         logger.debug(f"No content found for {url}")
         return None
 
-    # 3. Published date (JSON-LD is most reliable)
+    # 3. Published date and free/premium flag (JSON-LD is most reliable)
     published_at = None
+    is_premium = False
     ld_script = soup.find("script", type="application/ld+json")
     if ld_script and ld_script.string:
         try:
             ld = json.loads(ld_script.string)
             graph = ld.get("@graph", [])
-            for node in graph:
-                if node.get("datePublished"):
+            for node in graph + [ld]:
+                if not isinstance(node, dict):
+                    continue
+                if not published_at and node.get("datePublished"):
                     published_at = node["datePublished"]
-                    break
-            if not published_at and ld.get("datePublished"):
-                published_at = ld["datePublished"]
+                if "isAccessibleForFree" in node:
+                    free = node["isAccessibleForFree"]
+                    if isinstance(free, str):
+                        free = free.strip().lower() != "false"
+                    is_premium = not free
         except (json.JSONDecodeError, AttributeError):
             pass
 
@@ -243,12 +250,21 @@ def parse_article_page(url: str) -> Optional[Dict[str, Any]]:
     # 4. Section from URL
     section = infer_section_from_url(url)
 
+    og_image = soup.find("meta", property="og:image")
+    og_desc = soup.find("meta", property="og:description")
+
     return {
         "url": url,
         "title": title,
-        "full_text": full_text,
+        # Premium pages: keep only what everyone can see (the teaser).
+        "full_text": "" if is_premium else full_text,
+        "teaser": og_desc.get("content", "").strip() if og_desc else "",
+        "is_premium": is_premium,
+        "image_url": og_image.get("content", "").strip() or None if og_image else None,
         "published_at": published_at,
         "section": section,
+        "language": "en",
+        "source": "cna",
     }
 
 
